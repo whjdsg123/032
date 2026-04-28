@@ -1,11 +1,12 @@
 from datetime import datetime
+import uuid
 from flask import render_template, redirect, url_for, flash, request
 from flask_login import login_required, current_user
 from app.review import review
 from app import db
 from app.models import (
     AnalysisReport, DuplicateCheck, Test, Sample, 
-    MonitoringPoint, User, Notification
+    MonitoringPoint, User, Notification, Archive
 )
 
 
@@ -112,11 +113,34 @@ def approve_report(report_id):
     report.reviewed_at = datetime.now()
     db.session.commit()
     
+    existing_archive = Archive.query.filter_by(report_id=report.id).first()
+    
+    if not existing_archive:
+        archive_code = f'ARC-{datetime.now().strftime("%Y%m%d")}-{uuid.uuid4().hex[:6].upper()}'
+        
+        archive = Archive(
+            archive_code=archive_code,
+            report_id=report.id,
+            sample_id=report.sample_id,
+            archive_type='full',
+            storage_location='系统自动归档',
+            archivist_id=current_user.id,
+            retention_period=5
+        )
+        db.session.add(archive)
+        
+        sample = Sample.query.get(report.sample_id)
+        if sample:
+            sample.status = 'archived'
+        
+        db.session.commit()
+    
     notification = Notification(
         user_id=report.analyst_id,
         type='approval',
-        title='您的报告已通过审核',
-        message=f'报告 {report.report_code} 已通过审核。审核意见：{review_comments if review_comments else "无"}',
+        title='您的报告已通过审核并自动归档',
+        message=f'报告 {report.report_code} 已通过审核并自动归档。'
+               f'{"审核意见：" + review_comments if review_comments else ""}',
         related_type='report',
         related_id=report.id,
         priority='normal'
@@ -124,7 +148,10 @@ def approve_report(report_id):
     db.session.add(notification)
     db.session.commit()
     
-    flash('报告审核通过并已入库', 'success')
+    flash_message = '报告审核通过并已自动归档'
+    if not existing_archive:
+        flash_message += f'，归档编号：{archive_code}'
+    flash(flash_message, 'success')
     return redirect(url_for('review.index'))
 
 

@@ -17,6 +17,12 @@ def create_app(config_name='default'):
     db.init_app(app)
     login_manager.init_app(app)
     
+    from app.services.email_service import email_service
+    email_service.init_app(app)
+    
+    from app.services.scheduler_service import scheduler_service
+    scheduler_service.init_app(app)
+    
     from app.main import main as main_blueprint
     app.register_blueprint(main_blueprint)
     

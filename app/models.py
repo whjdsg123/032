@@ -102,6 +102,7 @@ class AnalysisReport(db.Model):
     recommendations = db.Column(db.Text)
     has_abnormal_data = db.Column(db.Boolean, default=False)
     status = db.Column(db.String(20), default='draft')  # draft, submitted, reviewing, approved, rejected
+    duplicate_check_status = db.Column(db.String(20), default='pending')  # pending, checked, confirmed
     reviewer_id = db.Column(db.Integer, db.ForeignKey('users.id'))
     review_comments = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -214,6 +215,7 @@ class Equipment(db.Model):
     model = db.Column(db.String(50))
     serial_number = db.Column(db.String(100))
     status = db.Column(db.String(20), default='available')  # available, in_use, maintenance, calibrated
+    permission_level = db.Column(db.String(20), default='standard')  # standard, restricted, critical
     location = db.Column(db.String(200))
     last_calibration_date = db.Column(db.DateTime)
     next_calibration_date = db.Column(db.DateTime)
@@ -229,6 +231,33 @@ class Equipment(db.Model):
         if self.next_calibration_date:
             return datetime.utcnow() >= self.next_calibration_date
         return False
+    
+    @property
+    def calibration_status(self):
+        if not self.last_calibration_date:
+            return 'never_calibrated'
+        
+        if self.is_calibration_due:
+            return 'overdue'
+        
+        if self.next_calibration_date:
+            days_until_due = (self.next_calibration_date - datetime.utcnow()).days
+            if days_until_due <= 7:
+                return 'due_soon'
+        
+        return 'calibrated'
+    
+    def can_book_auto_approve(self, user):
+        if user.has_role('admin'):
+            return True
+        
+        if self.permission_level == 'critical':
+            return False
+        
+        if self.permission_level == 'restricted':
+            return user.has_role('engineer')
+        
+        return user.has_role('engineer')
 
 
 class EquipmentBooking(db.Model):
@@ -296,3 +325,57 @@ class AlertThreshold(db.Model):
     unit = db.Column(db.String(20))
     enabled = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class InventoryItem(db.Model):
+    __tablename__ = 'inventory_items'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    item_code = db.Column(db.String(50), unique=True, nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    type = db.Column(db.String(20))  # reagent, consumable, equipment_part
+    category = db.Column(db.String(50))
+    unit = db.Column(db.String(20))
+    unit_price = db.Column(db.Float, default=0.0)
+    current_quantity = db.Column(db.Integer, default=0)
+    min_quantity = db.Column(db.Integer, default=10)
+    max_quantity = db.Column(db.Integer, default=100)
+    location = db.Column(db.String(100))
+    supplier = db.Column(db.String(100))
+    description = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    transactions = db.relationship('InventoryTransaction', backref='item', lazy='dynamic')
+    
+    @property
+    def is_low_stock(self):
+        return self.current_quantity <= self.min_quantity
+    
+    @property
+    def is_out_of_stock(self):
+        return self.current_quantity <= 0
+
+
+class InventoryTransaction(db.Model):
+    __tablename__ = 'inventory_transactions'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    item_id = db.Column(db.Integer, db.ForeignKey('inventory_items.id'))
+    transaction_type = db.Column(db.String(20))  # in, out, adjust
+    quantity = db.Column(db.Integer, nullable=False)
+    previous_quantity = db.Column(db.Integer)
+    new_quantity = db.Column(db.Integer)
+    unit_price = db.Column(db.Float)
+    total_amount = db.Column(db.Float)
+    purpose = db.Column(db.String(200))
+    monitoring_point_id = db.Column(db.Integer, db.ForeignKey('monitoring_points.id'))
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    budget_consumption_id = db.Column(db.Integer, db.ForeignKey('budget_consumptions.id'))
+    reference_number = db.Column(db.String(50))
+    notes = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    monitoring_point = db.relationship('MonitoringPoint', backref='inventory_transactions')
+    user = db.relationship('User', backref='inventory_transactions')
+    budget_consumption = db.relationship('BudgetConsumption', backref='inventory_transactions')

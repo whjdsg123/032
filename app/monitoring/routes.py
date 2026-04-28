@@ -182,6 +182,78 @@ def view_report(report_id):
                          tests=tests, duplicate_checks=duplicate_checks)
 
 
+@monitoring.route('/reports/<int:report_id>/check-duplicate', methods=['GET', 'POST'])
+@login_required
+def check_report_duplicate(report_id):
+    report = AnalysisReport.query.get_or_404(report_id)
+    
+    if report.analyst_id != current_user.id and not current_user.has_role('admin'):
+        flash('您没有权限操作此报告', 'danger')
+        return redirect(url_for('monitoring.view_report', report_id=report_id))
+    
+    if request.method == 'POST':
+        check_result, similar_reports = check_for_duplicates(report)
+        
+        duplicate_check = DuplicateCheck(
+            report_id=report_id,
+            check_result=check_result,
+            notes=f'自动查重完成，发现 {len(similar_reports)} 个相似报告'
+        )
+        
+        if similar_reports:
+            duplicate_check.similar_report_id = similar_reports[0].id
+            duplicate_check.similarity_score = calculate_similarity(
+                similar_reports[0].report_content or '',
+                report.report_content or ''
+            )
+        
+        db.session.add(duplicate_check)
+        report.duplicate_check_status = 'checked'
+        db.session.commit()
+        
+        if check_result == 'similar':
+            flash(f'查重完成，检测到 {len(similar_reports)} 个相似报告，请确认后再提交', 'warning')
+        else:
+            flash('查重完成，未发现相似报告', 'success')
+        
+        return redirect(url_for('monitoring.view_report', report_id=report_id))
+    
+    return render_template('monitoring/check_duplicate.html', report=report)
+
+
+@monitoring.route('/reports/<int:report_id>/confirm-duplicate', methods=['POST'])
+@login_required
+def confirm_duplicate(report_id):
+    report = AnalysisReport.query.get_or_404(report_id)
+    
+    if report.analyst_id != current_user.id and not current_user.has_role('admin'):
+        flash('您没有权限操作此报告', 'danger')
+        return redirect(url_for('monitoring.view_report', report_id=report_id))
+    
+    if report.duplicate_check_status != 'checked':
+        flash('请先进行查重检查', 'danger')
+        return redirect(url_for('monitoring.view_report', report_id=report_id))
+    
+    confirm_action = request.form.get('confirm_action')
+    notes = request.form.get('notes', '')
+    
+    if confirm_action == 'proceed':
+        report.duplicate_check_status = 'confirmed'
+        if notes:
+            latest_check = DuplicateCheck.query.filter_by(
+                report_id=report_id
+            ).order_by(DuplicateCheck.checked_at.desc()).first()
+            if latest_check:
+                latest_check.notes = f'{latest_check.notes}。提交人说明：{notes}'
+        
+        db.session.commit()
+        flash('已确认查重结果，可以提交报告', 'success')
+    else:
+        flash('已取消提交', 'info')
+    
+    return redirect(url_for('monitoring.view_report', report_id=report_id))
+
+
 @monitoring.route('/reports/<int:report_id>/submit', methods=['POST'])
 @login_required
 def submit_report(report_id):
@@ -191,19 +263,11 @@ def submit_report(report_id):
         flash('只有草稿状态的报告可以提交', 'danger')
         return redirect(url_for('monitoring.view_report', report_id=report_id))
     
+    if report.duplicate_check_status != 'confirmed':
+        flash('请先完成查重检查并确认结果后再提交', 'danger')
+        return redirect(url_for('monitoring.check_report_duplicate', report_id=report_id))
+    
     check_result, similar_reports = check_for_duplicates(report)
-    
-    duplicate_check = DuplicateCheck(
-        report_id=report_id,
-        check_result=check_result,
-        notes=f'自动查重完成，发现 {len(similar_reports)} 个相似报告'
-    )
-    
-    if similar_reports:
-        duplicate_check.similar_report_id = similar_reports[0].id
-        duplicate_check.similarity_score = 0.85
-    
-    db.session.add(duplicate_check)
     
     report.status = 'submitted'
     report.submitted_at = datetime.now()

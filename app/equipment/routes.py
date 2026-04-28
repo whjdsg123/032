@@ -102,6 +102,17 @@ def book_equipment(equipment_id):
         flash('该设备正在维护中，无法预约', 'danger')
         return redirect(url_for('equipment.view_equipment', equipment_id=equipment_id))
     
+    if equipment_item.calibration_status == 'overdue':
+        flash('该设备校准已过期，需要先校准后才能预约使用', 'danger')
+        return redirect(url_for('equipment.view_equipment', equipment_id=equipment_id))
+    
+    if equipment_item.permission_level == 'critical' and not current_user.has_role('admin'):
+        flash('该设备为关键设备，只有管理员可以预约', 'danger')
+        return redirect(url_for('equipment.view_equipment', equipment_id=equipment_id))
+    
+    if equipment_item.permission_level == 'restricted' and current_user.role == 'technician':
+        flash('该设备为受限设备，需要工程师或管理员审批后才能使用', 'info')
+    
     if request.method == 'POST':
         start_time_str = request.form.get('start_time')
         end_time_str = request.form.get('end_time')
@@ -137,7 +148,7 @@ def book_equipment(equipment_id):
             status='pending'
         )
         
-        if current_user.has_role('engineer') or current_user.has_role('admin'):
+        if equipment_item.can_book_auto_approve(current_user):
             booking.status = 'approved'
             booking.approved_by_id = current_user.id
         
@@ -145,20 +156,25 @@ def book_equipment(equipment_id):
         db.session.commit()
         
         if booking.status == 'approved':
-            flash('设备预约成功（自动批准）', 'success')
+            approval_message = f'设备预约成功（自动批准）'
+            if equipment_item.permission_level == 'restricted':
+                approval_message += '（您拥有工程师权限）'
+            flash(approval_message, 'success')
         else:
-            flash('设备预约已提交，等待审批', 'info')
+            flash(f'设备预约已提交，等待审批（该设备为{equipment_item.permission_level}级别）', 'info')
             
             admins = User.query.filter(User.role.in_(['admin', 'engineer'])).all()
             for admin in admins:
                 notification = Notification(
                     user_id=admin.id,
                     type='approval',
-                    title='新的设备预约申请',
-                    message=f'用户 {current_user.username} 申请预约设备 {equipment_item.name} ({equipment_item.equipment_code})，时间：{start_time.strftime("%Y-%m-%d %H:%M")} 至 {end_time.strftime("%Y-%m-%d %H:%M")}',
+                    title=f'新的设备预约申请（{equipment_item.permission_level}级别）',
+                    message=f'用户 {current_user.username} 申请预约设备 {equipment_item.name} ({equipment_item.equipment_code})，'
+                           f'权限级别：{equipment_item.permission_level}，'
+                           f'时间：{start_time.strftime("%Y-%m-%d %H:%M")} 至 {end_time.strftime("%Y-%m-%d %H:%M")}',
                     related_type='equipment_booking',
                     related_id=booking.id,
-                    priority='normal'
+                    priority='high' if equipment_item.permission_level == 'critical' else 'normal'
                 )
                 db.session.add(notification)
             db.session.commit()
@@ -173,7 +189,9 @@ def book_equipment(equipment_id):
     
     return render_template('equipment/book_equipment.html',
                          equipment=equipment_item,
-                         future_bookings=future_bookings)
+                         future_bookings=future_bookings,
+                         permission_level=equipment_item.permission_level,
+                         calibration_status=equipment_item.calibration_status)
 
 
 @equipment.route('/bookings')
@@ -311,6 +329,16 @@ def start_use_equipment(booking_id):
         flash('只有已批准的预约可以开始使用', 'danger')
         return redirect(url_for('equipment.view_booking', booking_id=booking_id))
     
+    calibration_status = equipment_item.calibration_status
+    
+    if calibration_status == 'never_calibrated':
+        flash('该设备从未校准过，无法使用，请先联系管理员校准', 'danger')
+        return redirect(url_for('equipment.view_booking', booking_id=booking_id))
+    
+    if calibration_status == 'overdue':
+        flash('该设备校准已过期，无法使用，请先联系管理员重新校准', 'danger')
+        return redirect(url_for('equipment.view_booking', booking_id=booking_id))
+    
     if request.method == 'POST':
         qr_code = request.form.get('qr_code')
         
@@ -319,13 +347,30 @@ def start_use_equipment(booking_id):
             flash('QR码验证失败，请扫描正确的设备二维码', 'danger')
             return redirect(url_for('equipment.start_use_equipment', booking_id=booking_id))
         
+        calibration_status_map = {
+            'calibrated': '校准有效',
+            'due_soon': '校准即将到期',
+            'overdue': '校准已过期',
+            'never_calibrated': '从未校准'
+        }
+        
+        actual_calibration_status = calibration_status_map.get(calibration_status, 'unknown')
+        
+        if equipment_item.last_calibration_date:
+            calibration_info = f'上次校准：{equipment_item.last_calibration_date.strftime("%Y-%m-%d")}'
+            if equipment_item.next_calibration_date:
+                calibration_info += f'，下次校准：{equipment_item.next_calibration_date.strftime("%Y-%m-%d")}'
+        else:
+            calibration_info = '无校准记录'
+        
         usage_log = EquipmentUsageLog(
             equipment_id=equipment_item.id,
             user_id=current_user.id,
             booking_id=booking_id,
             qr_code=qr_code,
             start_time=datetime.now(),
-            calibration_status_before='calibrated' if equipment_item.status == 'available' else 'unknown'
+            calibration_status_before=actual_calibration_status,
+            notes=f'自动获取校准状态：{actual_calibration_status}。{calibration_info}'
         )
         db.session.add(usage_log)
         
@@ -333,13 +378,30 @@ def start_use_equipment(booking_id):
         equipment_item.status = 'in_use'
         db.session.commit()
         
-        flash('设备已扫码开机，开始使用', 'success')
+        status_message = '设备已扫码开机，开始使用'
+        if calibration_status == 'due_soon':
+            status_message += f'。注意：该设备校准即将到期（{equipment_item.next_calibration_date.strftime("%Y-%m-%d")}），请尽快安排校准'
+        
+        flash(status_message, 'success' if calibration_status == 'calibrated' else 'warning')
         return redirect(url_for('equipment.usage_log', log_id=usage_log.id))
+    
+    calibration_status_display = {
+        'calibrated': ('校准有效', 'success'),
+        'due_soon': ('校准即将到期', 'warning'),
+        'overdue': ('校准已过期', 'danger'),
+        'never_calibrated': ('从未校准', 'danger')
+    }
+    
+    display_status, alert_type = calibration_status_display.get(calibration_status, ('未知状态', 'info'))
     
     return render_template('equipment/start_use.html',
                          booking=booking,
                          equipment=equipment_item,
-                         expected_qr=f'EQ-{equipment_item.equipment_code}')
+                         expected_qr=f'EQ-{equipment_item.equipment_code}',
+                         calibration_status=display_status,
+                         calibration_alert_type=alert_type,
+                         last_calibration_date=equipment_item.last_calibration_date,
+                         next_calibration_date=equipment_item.next_calibration_date)
 
 
 @equipment.route('/usage/<int:log_id>')
